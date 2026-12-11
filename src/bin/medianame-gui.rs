@@ -1,0 +1,1022 @@
+//! medianame — interface graphique.
+#![windows_subsystem = "windows"]
+
+use eframe::egui::{self, Color32, RichText};
+use egui_extras::{Column, TableBuilder};
+use medianame::config::{self, Config};
+use medianame::engine::{self, Mode, Options, Plan};
+use medianame::format;
+use medianame::providers::{Catalog, SeriesDb};
+use medianame::rename::{self, Action};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::cmp::Ordering;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::SystemTime;
+
+const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
+const RED: Color32 = Color32::from_rgb(230, 90, 80);
+const ORANGE: Color32 = Color32::from_rgb(235, 165, 60);
+const RENAME_FILL: Color32 = Color32::from_rgb(38, 145, 72);
+const SEARCH_FILL: Color32 = Color32::from_rgb(45, 105, 170);
+const TMDB_KEY_URL: &str = "https://www.themoviedb.org/settings/api";
+
+enum Status {
+    Waiting,
+    Planned(Plan),
+    Skipped(String),
+    Done(Plan),
+    Failed(String),
+}
+
+struct Row {
+    /// identifiant stable : les lignes peuvent être triées pendant une recherche
+    id: u64,
+    file: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    status: Status,
+    selected: bool,
+}
+
+impl Row {
+    fn new_name(&self) -> String {
+        match &self.status {
+            Status::Planned(p) | Status::Done(p) => p[0].1.file_name().unwrap_or_default().to_string_lossy().to_string(),
+            _ => String::new(),
+        }
+    }
+    fn status_rank(&self) -> u8 {
+        match self.status {
+            Status::Skipped(_) | Status::Failed(_) => 0,
+            Status::Waiting => 1,
+            Status::Planned(_) => 2,
+            Status::Done(_) => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Rename,
+    Help,
+}
+
+const MOVIE_EXAMPLES: &[(&str, &str)] = &[
+    ("{n} ({y}) [tmdbid-{id}] {voix} {qualite}", "par défaut"),
+    ("{ny}", "le plus simple"),
+    ("Films/{n} ({y}) [tmdbid-{id}]/{n} ({y}) {voix} {qualite}", "un dossier par film (Jellyfin / Plex)"),
+    ("Films/{y}/{ny} [{qualite}]", "rangé par année"),
+];
+const SERIES_EXAMPLES: &[(&str, &str)] = &[
+    ("{n} - {s00e00} - {t}", "par défaut"),
+    ("Séries/{n}/Saison {s}/{n} - {s00e00} - {t}", "un dossier par série et par saison"),
+    ("Séries/{n} [tmdbid-{id}]/Saison {s00}/{n} {s00e00} {voix} {qualite}", "Jellyfin / Plex avec identifiant"),
+    ("{n} {sxe} {t}", "format court 1x03"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Name,
+    Path,
+    NewName,
+    Status,
+    Size,
+    Date,
+}
+
+impl SortKey {
+    const ALL: [SortKey; 6] = [SortKey::Name, SortKey::Path, SortKey::NewName, SortKey::Status, SortKey::Size, SortKey::Date];
+    fn label(self) -> &'static str {
+        match self {
+            SortKey::Name => "Nom du fichier",
+            SortKey::Path => "Chemin complet",
+            SortKey::NewName => "Nouveau nom",
+            SortKey::Status => "Statut",
+            SortKey::Size => "Taille",
+            SortKey::Date => "Date de modification",
+        }
+    }
+}
+
+/// Tri « naturel » comme FileBot : « Episode 2 » avant « Episode 10 », sans tenir compte de la casse.
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(c) = a.peek().copied().filter(char::is_ascii_digit) {
+                    na.push(c);
+                    a.next();
+                }
+                let mut nb = String::new();
+                while let Some(c) = b.peek().copied().filter(char::is_ascii_digit) {
+                    nb.push(c);
+                    b.next();
+                }
+                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let o = x.to_lowercase().cmp(y.to_lowercase());
+                if o != Ordering::Equal {
+                    return o;
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
+fn human_size(n: u64) -> String {
+    const U: [&str; 5] = ["o", "Ko", "Mo", "Go", "To"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{n} o") } else { format!("{v:.1} {}", U[i]) }
+}
+
+/// En-tête de colonne cliquable ; renvoie true si cliqué.
+fn sort_header(ui: &mut egui::Ui, text: &str, key: SortKey, current: SortKey, desc: bool) -> bool {
+    let label = if key == current { format!("{text} {}", if desc { "⬇" } else { "⬆" }) } else { text.to_string() };
+    ui.add(egui::Button::new(RichText::new(label).strong()).frame(false))
+        .on_hover_text("Cliquer pour trier")
+        .clicked()
+}
+
+enum Msg {
+    Planned(u64, Result<Plan, String>),
+    Applied(u64, Result<Plan, String>),
+    KeyCheck(Result<(), String>),
+    Finished(String),
+}
+
+struct App {
+    cfg: Config,
+    key_input: String,
+    show_key: bool,
+    key_status: Option<Result<String, String>>,
+    settings_open: bool,
+    mode: Mode,
+    action: Action,
+    rows: Vec<Row>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    busy: usize,
+    status: String,
+    next_id: u64,
+    sort_key: SortKey,
+    sort_desc: bool,
+    /// dernière ligne cliquée, pour Maj+clic
+    anchor: Option<usize>,
+    tab: Tab,
+    try_template: String,
+    try_episode: bool,
+}
+
+impl App {
+    fn new() -> Self {
+        let cfg = Config::load();
+        let (tx, rx) = channel();
+        let has_key = cfg.effective_key().is_some();
+        Self {
+            key_input: cfg.tmdb_key.clone(),
+            cfg,
+            show_key: false,
+            key_status: None,
+            settings_open: !has_key,
+            mode: Mode::Auto,
+            action: Action::Move,
+            rows: Vec::new(),
+            tx,
+            rx,
+            busy: 0,
+            status: "Glisse des fichiers ou des dossiers ici, ou utilise « Ajouter ».".into(),
+            next_id: 0,
+            sort_key: SortKey::Name,
+            sort_desc: false,
+            anchor: None,
+            tab: Tab::Rename,
+            try_template: config::DEFAULT_MOVIE_FORMAT.into(),
+            try_episode: false,
+        }
+    }
+
+    fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        let known: HashSet<PathBuf> = self.rows.iter().map(|r| r.file.clone()).collect();
+        let new: Vec<_> = engine::collect(&paths).into_iter().filter(|p| !known.contains(p)).collect();
+        self.status = format!("{} vidéo(s) ajoutée(s).", new.len());
+        for file in new {
+            let md = std::fs::metadata(&file).ok();
+            self.rows.push(Row {
+                id: self.next_id,
+                size: md.as_ref().map_or(0, |m| m.len()),
+                modified: md.and_then(|m| m.modified().ok()),
+                file,
+                status: Status::Waiting,
+                selected: false,
+            });
+            self.next_id += 1;
+        }
+        self.sort_rows();
+    }
+
+    fn sort_rows(&mut self) {
+        let key = self.sort_key;
+        let name = |r: &Row| r.file.file_name().unwrap_or_default().to_string_lossy().to_string();
+        self.rows.sort_by(|a, b| {
+            let o = match key {
+                SortKey::Name => natural_cmp(&name(a), &name(b)),
+                SortKey::Path => natural_cmp(&a.file.to_string_lossy(), &b.file.to_string_lossy()),
+                SortKey::NewName => natural_cmp(&a.new_name(), &b.new_name()),
+                SortKey::Status => a.status_rank().cmp(&b.status_rank()),
+                SortKey::Size => a.size.cmp(&b.size),
+                SortKey::Date => a.modified.cmp(&b.modified),
+            };
+            // départage par nom pour un ordre stable
+            o.then_with(|| natural_cmp(&name(a), &name(b)))
+        });
+        if self.sort_desc {
+            self.rows.reverse();
+        }
+        self.anchor = None;
+    }
+
+    fn click_row(&mut self, i: usize, m: egui::Modifiers) {
+        if m.shift {
+            let a = self.anchor.unwrap_or(i);
+            let (lo, hi) = (a.min(i), a.max(i));
+            if !m.command {
+                self.rows.iter_mut().for_each(|r| r.selected = false);
+            }
+            for r in &mut self.rows[lo..=hi] {
+                r.selected = true;
+            }
+        } else if m.command {
+            self.rows[i].selected = !self.rows[i].selected;
+            self.anchor = Some(i);
+        } else {
+            let only_this = self.rows[i].selected && self.rows.iter().filter(|r| r.selected).count() == 1;
+            self.rows.iter_mut().for_each(|r| r.selected = false);
+            self.rows[i].selected = !only_this;
+            self.anchor = Some(i);
+        }
+    }
+
+    /// Retire de la liste (les fichiers ne sont pas touchés).
+    fn remove_selected(&mut self) {
+        let before = self.rows.len();
+        self.rows.retain(|r| !r.selected);
+        let n = before - self.rows.len();
+        if n > 0 {
+            self.status = format!("{n} élément(s) retiré(s) de la liste (les fichiers ne sont pas supprimés).");
+        }
+        self.anchor = None;
+    }
+
+    fn options(&self) -> Options {
+        Options {
+            mode: self.mode,
+            movie_format: self.cfg.movie_format.clone(),
+            series_format: self.cfg.series_format.clone(),
+            output: self.cfg.output.clone(),
+            min_score: 0.6,
+        }
+    }
+
+    fn save_cfg(&mut self) {
+        if let Err(e) = self.cfg.save() {
+            self.status = format!("Impossible d'enregistrer les réglages : {e:#}");
+        }
+    }
+
+    fn search(&mut self, ctx: &egui::Context) {
+        let key = self.cfg.effective_key();
+        let (lang, db, opts) = (self.cfg.lang.clone(), self.cfg.effective_db(), self.options());
+        let jobs: Vec<(u64, PathBuf)> = self
+            .rows
+            .iter_mut()
+            .filter(|r| !matches!(r.status, Status::Done(_)))
+            .map(|r| {
+                r.status = Status::Waiting;
+                (r.id, r.file.clone())
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        self.busy += 1;
+        self.status = format!("Recherche de {} fichier(s) sur {}…", jobs.len(), db.label());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut cat = match Catalog::new(key, lang, db) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(Msg::Finished(format!("Erreur : {e:#}")));
+                    return;
+                }
+            };
+            for (i, f) in jobs {
+                let _ = tx.send(Msg::Planned(i, engine::plan_file(&mut cat, &f, &opts)));
+                ctx.request_repaint();
+            }
+            let _ = tx.send(Msg::Finished("Recherche terminée. Vérifie les noms puis clique « Renommer ».".into()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply(&mut self, ctx: &egui::Context) {
+        let jobs: Vec<(u64, Plan)> = self
+            .rows
+            .iter()
+            .filter_map(|r| match &r.status {
+                Status::Planned(p) => Some((r.id, p.clone())),
+                _ => None,
+            })
+            .collect();
+        if jobs.is_empty() {
+            self.status = "Rien à renommer : lance d'abord « Chercher les noms ».".into();
+            return;
+        }
+        self.busy += 1;
+        let action = self.action;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let batch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut targets = HashSet::new();
+            let mut done_all = Vec::new();
+            let (mut ok, mut ko) = (0, 0);
+            for (i, plan) in jobs {
+                let mut done = Vec::new();
+                let mut err = None;
+                for (from, to) in plan {
+                    if from == to {
+                        continue;
+                    }
+                    if to.exists() || !targets.insert(to.clone()) {
+                        err = Some(format!("la destination existe déjà : {}", to.display()));
+                        break;
+                    }
+                    match rename::apply(action, &from, &to) {
+                        Ok(()) => done.push((from, to)),
+                        Err(e) => {
+                            err = Some(format!("{e:#}"));
+                            break;
+                        }
+                    }
+                }
+                done_all.extend(done.iter().cloned());
+                let res = match err {
+                    Some(e) => {
+                        ko += 1;
+                        Err(e)
+                    }
+                    None => {
+                        ok += 1;
+                        Ok(done)
+                    }
+                };
+                let _ = tx.send(Msg::Applied(i, res));
+                ctx.request_repaint();
+            }
+            let msg = match rename::record(batch, action, &done_all) {
+                Ok(()) => format!("{ok} fichier(s) renommé(s), {ko} en erreur."),
+                Err(e) => format!("{ok} renommé(s), mais l'historique n'a pas pu être écrit : {e:#}"),
+            };
+            let _ = tx.send(Msg::Finished(msg));
+            ctx.request_repaint();
+        });
+    }
+
+    fn revert(&mut self) {
+        match rename::revert_last() {
+            Ok(lines) => {
+                let n = lines.iter().filter(|l| l.starts_with("[annulé]")).count();
+                self.status = format!("{n} fichier(s) remis en place.");
+                // les lignes renommées redeviennent « à chercher »
+                for r in self.rows.iter_mut() {
+                    if matches!(r.status, Status::Done(_)) && r.file.exists() {
+                        r.status = Status::Waiting;
+                    }
+                }
+            }
+            Err(e) => self.status = format!("Annulation impossible : {e:#}"),
+        }
+    }
+
+    fn check_key(&mut self, ctx: &egui::Context) {
+        let key = self.key_input.trim().to_string();
+        let lang = self.cfg.lang.clone();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        self.key_status = Some(Ok("Vérification…".into()));
+        std::thread::spawn(move || {
+            let res = Catalog::new(Some(key), lang, SeriesDb::Tmdb)
+                .and_then(|c| c.check_tmdb())
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::KeyCheck(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Planned(i, r) => {
+                    if let Some(row) = self.rows.iter_mut().find(|r| r.id == i) {
+                        row.status = match r {
+                            Ok(p) => Status::Planned(p),
+                            Err(e) => Status::Skipped(e),
+                        };
+                    }
+                }
+                Msg::Applied(i, r) => {
+                    if let Some(row) = self.rows.iter_mut().find(|r| r.id == i) {
+                        row.status = match r {
+                            Ok(p) => Status::Done(p),
+                            Err(e) => Status::Failed(e),
+                        };
+                    }
+                }
+                Msg::KeyCheck(r) => {
+                    self.key_status = Some(match r {
+                        Ok(()) => Ok("Clé valide ✔".into()),
+                        Err(e) if e.contains("401") => {
+                            Err("Clé refusée par TMDb : vérifie qu'elle est complète (clé API v3 ou jeton de lecture v4).".into())
+                        }
+                        Err(e) => Err(format!("Test impossible : {e}")),
+                    });
+                }
+                Msg::Finished(s) => {
+                    self.busy = self.busy.saturating_sub(1);
+                    self.status = s;
+                }
+            }
+        }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // --- clé TMDb ---
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Clé API TMDb :").strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.key_input)
+                    .password(!self.show_key)
+                    .desired_width(360.0)
+                    .hint_text("colle ici ta clé (v3) ou ton jeton de lecture (v4)"),
+            );
+            if ui.button(if self.show_key { "Masquer" } else { "Afficher" }).clicked() {
+                self.show_key = !self.show_key;
+            }
+            if ui.button("💾 Enregistrer").clicked() {
+                self.cfg.tmdb_key = self.key_input.trim().to_string();
+                self.save_cfg();
+                self.check_key(ctx);
+            }
+            if ui.button("Tester").clicked() {
+                self.check_key(ctx);
+            }
+        });
+        ui.horizontal(|ui| {
+            match &self.key_status {
+                Some(Ok(s)) => {
+                    ui.colored_label(GREEN, s);
+                }
+                Some(Err(s)) => {
+                    ui.colored_label(RED, s);
+                }
+                None if self.cfg.effective_key().is_some() => {
+                    ui.colored_label(GREEN, "Clé enregistrée.");
+                }
+                None => {
+                    ui.colored_label(ORANGE, "Pas de clé : les films ne seront pas reconnus (les séries passent par TVmaze).");
+                }
+            }
+            ui.hyperlink_to("Obtenir une clé gratuite sur themoviedb.org", TMDB_KEY_URL);
+        });
+        ui.separator();
+
+        // --- base, langue, destination ---
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Base pour les séries :");
+            let auto_label = format!("Auto ({})", self.cfg.effective_db().label());
+            egui::ComboBox::from_id_salt("db")
+                .selected_text(match self.cfg.db {
+                    None => auto_label.clone(),
+                    Some(d) => d.label().to_string(),
+                })
+                .show_ui(ui, |ui| {
+                    changed |= ui.selectable_value(&mut self.cfg.db, None, auto_label).changed();
+                    changed |= ui.selectable_value(&mut self.cfg.db, Some(SeriesDb::Tmdb), "TMDb").changed();
+                    changed |= ui.selectable_value(&mut self.cfg.db, Some(SeriesDb::Tvmaze), "TVmaze").changed();
+                });
+            ui.add_space(12.0);
+            ui.label("Langue :");
+            egui::ComboBox::from_id_salt("lang").selected_text(self.cfg.lang.clone()).show_ui(ui, |ui| {
+                for l in ["fr-FR", "fr-CA", "en-US", "es-ES", "de-DE", "it-IT"] {
+                    changed |= ui.selectable_value(&mut self.cfg.lang, l.to_string(), l).changed();
+                }
+            });
+            ui.add_space(12.0);
+            ui.label("Destination :");
+            let dest = self
+                .cfg
+                .output
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "même dossier que le fichier".into());
+            ui.label(RichText::new(dest).monospace());
+            if ui.button("Choisir…").clicked() {
+                if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                    self.cfg.output = Some(d);
+                    changed = true;
+                }
+            }
+            if self.cfg.output.is_some() && ui.button("✖").on_hover_text("Revenir au dossier d'origine").clicked() {
+                self.cfg.output = None;
+                changed = true;
+            }
+        });
+
+        // --- modèles ---
+        let width = (ui.available_width() - 260.0).clamp(250.0, 700.0);
+        ui.horizontal(|ui| {
+            ui.add_sized([110.0, 20.0], egui::Label::new("Modèle films :"));
+            changed |= ui
+                .add(egui::TextEdit::singleline(&mut self.cfg.movie_format).desired_width(width).font(egui::TextStyle::Monospace))
+                .on_hover_text(format!("Variables : {}\n« / » crée des dossiers, ex. Films/{{ny}}/{{ny}}", format::MOVIE_VARS))
+                .lost_focus();
+            if ui.small_button("Par défaut").clicked() {
+                self.cfg.movie_format = config::DEFAULT_MOVIE_FORMAT.into();
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized([110.0, 20.0], egui::Label::new("Modèle séries :"));
+            changed |= ui
+                .add(egui::TextEdit::singleline(&mut self.cfg.series_format).desired_width(width).font(egui::TextStyle::Monospace))
+                .on_hover_text(format!(
+                    "Variables : {}\n« / » crée des dossiers, ex. Séries/{{n}}/Saison {{s}}/{{n}} - {{s00e00}} - {{t}}",
+                    format::EPISODE_VARS
+                ))
+                .lost_focus();
+            if ui.small_button("Par défaut").clicked() {
+                self.cfg.series_format = config::DEFAULT_SERIES_FORMAT.into();
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.weak("Survole un modèle pour voir les variables. Liste complète, exemples et aperçu :");
+            if ui.link("onglet « Aide nommage »").clicked() {
+                self.tab = Tab::Help;
+            }
+        });
+        if changed {
+            self.save_cfg();
+        }
+    }
+
+    fn help_ui(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.heading("Comment écrire un modèle de nommage");
+            ui.add_space(4.0);
+            ui.label("Un modèle est le nom final, avec des variables entre accolades qui sont remplacées par les infos trouvées :");
+            ui.indent("rules", |ui| {
+                ui.label("• {n} devient le titre, {y} l'année, etc. Tout le reste (espaces, tirets, parenthèses, crochets…) est recopié tel quel.");
+                ui.label("• / crée des dossiers : « Films/{ny}/{ny} » range chaque film dans son propre dossier.");
+                ui.label("• Si une variable est vide (ex. {voix} inconnue), les () ou [] restés vides et les espaces en trop sont retirés.");
+                ui.label("• Les caractères interdits par Windows ( \\ / : * ? \" < > | ) sont retirés ; « : » devient « - ».");
+                ui.label("• L'extension (.mkv, .mp4…) est ajoutée automatiquement, et les sous-titres suivent avec le même nom.");
+                ui.label("• Contrairement à FileBot, pas d'expressions Groovy ni d'expressions régulières : uniquement ces variables.");
+            });
+
+            ui.add_space(10.0);
+            ui.heading("Variables");
+            ui.add_space(4.0);
+            egui::Grid::new("vars").striped(true).num_columns(5).spacing([16.0, 6.0]).show(ui, |ui| {
+                ui.strong("Variable");
+                ui.strong("Signification");
+                ui.strong("Films");
+                ui.strong("Séries");
+                ui.strong("Exemple");
+                ui.end_row();
+                let (movie, ep) = (engine::sample_bindings(false), engine::sample_bindings(true));
+                for (var, desc, m, e) in format::VARIABLES {
+                    let token = format!("{{{var}}}");
+                    if ui
+                        .add(egui::Button::new(RichText::new(&token).monospace().strong()).frame(false))
+                        .on_hover_text("Cliquer pour l'ajouter au modèle d'essai ci-dessous")
+                        .clicked()
+                    {
+                        self.try_template.push_str(&token);
+                    }
+                    ui.label(*desc);
+                    ui.label(if *m { "✔" } else { "" });
+                    ui.label(if *e { "✔" } else { "" });
+                    let ex = if *m { movie.get(var) } else { ep.get(var) }.cloned().unwrap_or_default();
+                    ui.label(RichText::new(ex).monospace().weak());
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("{voix} :").strong());
+            ui.indent("voix", |ui| {
+                ui.label("• MULTi : plusieurs pistes audio dont le français · VF : audio français seulement");
+                ui.label("• VOSTFR : audio étranger + sous-titres français (intégrés ou fichier .fr.srt à côté) · VO : audio étranger sans sous-titres français");
+                ui.label("• Lu dans les pistes des fichiers MKV/MP4 ; sinon d'après le nom (MULTi, VOSTFR, FRENCH, TRUEFRENCH, VFF…).");
+            });
+            ui.label(RichText::new("{qualite} :").strong());
+            ui.indent("qualite", |ui| {
+                ui.label("• Lue dans la résolution réelle de la vidéo (MKV/MP4), sinon d'après le nom (2160p, 4K, 1080p, 720p…).");
+            });
+
+            ui.add_space(10.0);
+            ui.heading("Essayer un modèle");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.try_episode, false, "Film");
+                ui.radio_value(&mut self.try_episode, true, "Épisode");
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.try_template)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+            let b = engine::sample_bindings(self.try_episode);
+            match format::render(&self.try_template, &b) {
+                Ok(p) => {
+                    ui.horizontal(|ui| {
+                        ui.label("Résultat :");
+                        ui.label(RichText::new(format!("{}.mkv", p.display())).monospace().color(GREEN).strong());
+                    });
+                }
+                Err(e) => {
+                    ui.colored_label(RED, format!("Erreur : {e}"));
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Utiliser pour les films").clicked() {
+                    self.cfg.movie_format = self.try_template.clone();
+                    self.save_cfg();
+                    self.status = "Modèle films enregistré.".into();
+                }
+                if ui.button("Utiliser pour les séries").clicked() {
+                    self.cfg.series_format = self.try_template.clone();
+                    self.save_cfg();
+                    self.status = "Modèle séries enregistré.".into();
+                }
+                ui.weak(format!(
+                    "Actuels — films : {}   ·   séries : {}",
+                    self.cfg.movie_format, self.cfg.series_format
+                ));
+            });
+
+            ui.add_space(10.0);
+            ui.heading("Exemples");
+            ui.add_space(4.0);
+            for (title, list, episode) in [("Films", MOVIE_EXAMPLES, false), ("Séries", SERIES_EXAMPLES, true)] {
+                ui.label(RichText::new(title).strong());
+                let b = engine::sample_bindings(episode);
+                egui::Grid::new(title).striped(true).num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
+                    for (tpl, what) in list {
+                        if ui.button("Essayer").clicked() {
+                            self.try_template = tpl.to_string();
+                            self.try_episode = episode;
+                        }
+                        ui.label(RichText::new(*tpl).monospace()).on_hover_text(*what);
+                        let out = format::render(tpl, &b).map(|p| format!("{}.mkv", p.display())).unwrap_or_default();
+                        ui.label(RichText::new(out).monospace().weak());
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn table_ui(&mut self, ui: &mut egui::Ui) {
+        // barre de tri / sélection
+        ui.horizontal(|ui| {
+            ui.label("Trier par :");
+            let before = (self.sort_key, self.sort_desc);
+            egui::ComboBox::from_id_salt("sort").selected_text(self.sort_key.label()).show_ui(ui, |ui| {
+                for k in SortKey::ALL {
+                    ui.selectable_value(&mut self.sort_key, k, k.label());
+                }
+            });
+            if ui.button(if self.sort_desc { "⬇ Décroissant" } else { "⬆ Croissant" }).clicked() {
+                self.sort_desc = !self.sort_desc;
+            }
+            if before != (self.sort_key, self.sort_desc) {
+                self.sort_rows();
+            }
+            ui.separator();
+            let n = self.rows.iter().filter(|r| r.selected).count();
+            ui.label(format!("{} fichier(s)", self.rows.len()));
+            if n > 0 {
+                ui.label(RichText::new(format!("· {n} sélectionné(s)")).strong());
+                if ui.add_enabled(self.busy == 0, egui::Button::new("Retirer de la liste")).clicked() {
+                    self.remove_selected();
+                }
+            }
+            ui.weak("   Clic / Ctrl+clic / Maj+clic : sélectionner · Ctrl+A : tout · Suppr : retirer de la liste");
+        });
+
+        let out = self.cfg.output.clone();
+        let base_of = |from: &Path, to: &Path| -> String {
+            let base = out.clone().unwrap_or_else(|| from.parent().unwrap_or(Path::new("")).to_path_buf());
+            to.strip_prefix(&base).unwrap_or(to).display().to_string()
+        };
+        let (key, desc) = (self.sort_key, self.sort_desc);
+        let mut clicked = None;
+        let mut remove = None;
+        let mut header_click = None;
+        let rows = &self.rows;
+        let text_color = ui.visuals().text_color();
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .sense(egui::Sense::click())
+            .auto_shrink([false, false])
+            .column(Column::exact(22.0))
+            .column(Column::initial(420.0).at_least(150.0).clip(true))
+            .column(Column::remainder().at_least(200.0).clip(true))
+            .column(Column::exact(70.0))
+            .column(Column::exact(24.0))
+            .header(24.0, |mut h| {
+                h.col(|_| {});
+                h.col(|ui| {
+                    if sort_header(ui, "Fichier d'origine", SortKey::Name, key, desc) {
+                        header_click = Some(SortKey::Name);
+                    }
+                });
+                h.col(|ui| {
+                    if sort_header(ui, "Nouveau nom", SortKey::NewName, key, desc) {
+                        header_click = Some(SortKey::NewName);
+                    }
+                });
+                h.col(|ui| {
+                    if sort_header(ui, "Taille", SortKey::Size, key, desc) {
+                        header_click = Some(SortKey::Size);
+                    }
+                });
+                h.col(|_| {});
+            })
+            .body(|body| {
+                body.rows(24.0, rows.len(), |mut row| {
+                    let i = row.index();
+                    let r = &rows[i];
+                    row.set_selected(r.selected);
+                    let name = r.file.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    row.col(|ui| {
+                        let (icon, color) = match r.status {
+                            Status::Waiting => ("•", Color32::GRAY),
+                            Status::Planned(_) => ("➡", ORANGE),
+                            Status::Skipped(_) | Status::Failed(_) => ("✖", RED),
+                            Status::Done(_) => ("✔", GREEN),
+                        };
+                        ui.add(egui::Label::new(RichText::new(icon).color(color)).selectable(false));
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(&name).selectable(false))
+                            .on_hover_text(r.file.display().to_string());
+                    });
+                    row.col(|ui| match &r.status {
+                        Status::Waiting => {
+                            ui.add(egui::Label::new(RichText::new("—").weak()).selectable(false));
+                        }
+                        Status::Planned(p) | Status::Done(p) => {
+                            let (from, to) = &p[0];
+                            let mut text = base_of(from, to);
+                            if p.len() > 1 {
+                                text += &format!("   (+{} sous-titre(s))", p.len() - 1);
+                            }
+                            let color = if matches!(r.status, Status::Done(_)) { GREEN } else { text_color };
+                            ui.add(egui::Label::new(RichText::new(text).color(color)).selectable(false))
+                                .on_hover_text(to.display().to_string());
+                        }
+                        Status::Skipped(e) | Status::Failed(e) => {
+                            ui.add(egui::Label::new(RichText::new(e).color(RED)).selectable(false)).on_hover_text(e);
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(human_size(r.size)).weak()).selectable(false));
+                    });
+                    row.col(|ui| {
+                        if ui.small_button("✖").on_hover_text("Retirer de la liste (le fichier n'est pas supprimé)").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    if remove != Some(i) && row.response().clicked() {
+                        clicked = Some(i);
+                    }
+                });
+            });
+
+        if let Some(k) = header_click {
+            if self.sort_key == k {
+                self.sort_desc = !self.sort_desc;
+            } else {
+                self.sort_key = k;
+                self.sort_desc = false;
+            }
+            self.sort_rows();
+        }
+        if let Some(i) = clicked {
+            let m = ui.input(|inp| inp.modifiers);
+            self.click_row(i, m);
+        }
+        if let Some(i) = remove {
+            if self.busy == 0 {
+                self.rows.remove(i);
+                self.anchor = None;
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+
+        // glisser-déposer
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() && self.busy == 0 {
+            self.add_paths(dropped);
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
+        egui::TopBottomPanel::top("settings").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("medianame");
+                ui.weak("renommer films et séries");
+                ui.add_space(24.0);
+                ui.selectable_value(&mut self.tab, Tab::Rename, RichText::new("📂 Renommer").size(15.0));
+                ui.selectable_value(&mut self.tab, Tab::Help, RichText::new("ℹ Aide nommage").size(15.0));
+            });
+            egui::CollapsingHeader::new(RichText::new("⚙ Réglages et clé TMDb").strong())
+                .open(if self.settings_open { Some(true) } else { None })
+                .show(ui, |ui| {
+                    self.settings_ui(ui, ctx);
+                });
+            self.settings_open = false;
+            ui.add_space(4.0);
+        });
+
+        // raccourcis clavier (sauf pendant la saisie dans un champ texte)
+        if !ctx.wants_keyboard_input() && !self.rows.is_empty() {
+            let (select_all, delete, escape) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::A),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            });
+            if select_all {
+                self.rows.iter_mut().for_each(|r| r.selected = true);
+            }
+            if delete && self.busy == 0 {
+                self.remove_selected();
+            }
+            if escape {
+                self.rows.iter_mut().for_each(|r| r.selected = false);
+            }
+        }
+
+        egui::TopBottomPanel::bottom("actions").show_animated(ctx, self.tab == Tab::Rename, |ui| {
+            ui.add_space(6.0);
+            let idle = self.busy == 0;
+            // ligne 1 : gestion de la liste + options
+            ui.horizontal(|ui| {
+                if ui.add_enabled(idle, egui::Button::new("➕ Ajouter des fichiers")).clicked() {
+                    if let Some(files) = rfd::FileDialog::new().add_filter("Vidéos", engine::VIDEO_EXT).pick_files() {
+                        self.add_paths(files);
+                    }
+                }
+                if ui.add_enabled(idle, egui::Button::new("➕ Ajouter un dossier")).clicked() {
+                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                        self.add_paths(vec![d]);
+                    }
+                }
+                if ui.add_enabled(idle && !self.rows.is_empty(), egui::Button::new("Vider la liste")).clicked() {
+                    self.rows.clear();
+                    self.anchor = None;
+                }
+                ui.separator();
+                ui.label("Type :");
+                egui::ComboBox::from_id_salt("mode")
+                    .selected_text(match self.mode {
+                        Mode::Auto => "Auto",
+                        Mode::Movie => "Films",
+                        Mode::Tv => "Séries",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.mode, Mode::Auto, "Auto");
+                        ui.selectable_value(&mut self.mode, Mode::Movie, "Films");
+                        ui.selectable_value(&mut self.mode, Mode::Tv, "Séries (y compris numéros seuls)");
+                    });
+                ui.label("Action :");
+                egui::ComboBox::from_id_salt("action")
+                    .selected_text(match self.action {
+                        Action::Move => "Déplacer / renommer",
+                        Action::Copy => "Copier",
+                        Action::Hardlink => "Lien physique",
+                        Action::Test => "Simulation",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.action, Action::Move, "Déplacer / renommer");
+                        ui.selectable_value(&mut self.action, Action::Copy, "Copier");
+                        ui.selectable_value(&mut self.action, Action::Hardlink, "Lien physique (même disque)");
+                    });
+                ui.separator();
+                if ui.add_enabled(idle, egui::Button::new("⟲ Annuler le dernier renommage")).clicked() {
+                    self.revert();
+                }
+            });
+            ui.add_space(6.0);
+            // ligne 2 : état à gauche, les deux grosses actions à droite
+            ui.horizontal(|ui| {
+                if self.busy > 0 {
+                    ui.spinner();
+                }
+                ui.label(&self.status);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let planned = self.rows.iter().filter(|r| matches!(r.status, Status::Planned(_))).count();
+                    let rename_btn = egui::Button::new(
+                        RichText::new(format!("✔  RENOMMER  ({planned})")).size(20.0).strong().color(Color32::WHITE),
+                    )
+                    .fill(RENAME_FILL)
+                    .min_size(egui::vec2(240.0, 46.0));
+                    if ui
+                        .add_enabled(idle && planned > 0, rename_btn)
+                        .on_disabled_hover_text("Lance d'abord « Chercher les noms »")
+                        .clicked()
+                    {
+                        self.apply(ctx);
+                    }
+                    ui.add_space(8.0);
+                    let search_btn = egui::Button::new(
+                        RichText::new("🔍  Chercher les noms").size(17.0).strong().color(Color32::WHITE),
+                    )
+                    .fill(SEARCH_FILL)
+                    .min_size(egui::vec2(200.0, 46.0));
+                    if ui.add_enabled(idle && !self.rows.is_empty(), search_btn).clicked() {
+                        self.search(ctx);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.tab == Tab::Help {
+                self.help_ui(ui);
+            } else if self.rows.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("Glisse ici des vidéos ou des dossiers\n(ou utilise « Ajouter » en bas)")
+                            .size(20.0)
+                            .color(if hovering { GREEN } else { Color32::GRAY }),
+                    );
+                });
+            } else {
+                self.table_ui(ui);
+            }
+        });
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("medianame")
+            .with_inner_size([1150.0, 720.0])
+            .with_min_inner_size([800.0, 450.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("medianame", options, Box::new(|_cc| {
+            let mut app = App::new();
+            // fichiers/dossiers passés en argument (ou glissés sur l'exe)
+            let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+            if !args.is_empty() {
+                app.add_paths(args);
+            }
+            Ok(Box::new(app))
+        }))
+}
