@@ -8,7 +8,21 @@ de release, similarité de noms) est portée depuis le **code source GPL de File
 (dernière révision publique, avril 2016). Ce projet est donc distribué sous **GPL v2**
 (voir `LICENSE`). Le FileBot commercial actuel n'a pas été décompilé.
 
-## Installation
+## Télécharger
+
+Dernière version : <https://github.com/Oreo81/medianame/releases/latest>
+
+- `medianame-setup-X.Y.Z.exe` : installateur (menu Démarrer, icône sur le Bureau en option,
+  désinstallation via les Paramètres Windows) ;
+- `medianame-X.Y.Z-windows-x64.zip` : version portable, rien à installer.
+
+Les exécutables ne sont pas signés : Windows SmartScreen peut afficher un avertissement
+(« Informations complémentaires » → « Exécuter quand même »).
+
+Publier une nouvelle version : changer `version` dans `Cargo.toml`, puis
+`git tag v0.2.0 && git push origin v0.2.0` ; GitHub Actions compile et publie la release.
+
+## Compiler soi-même
 
 ```powershell
 cargo build --release
