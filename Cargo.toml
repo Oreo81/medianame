@@ -1,6 +1,6 @@
 [package]
 name = "medianame"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-2.0-only"
 description = "Renommeur de films et séries en ligne de commande (logique de détection portée depuis le code GPL de FileBot 2016)"
