@@ -4,11 +4,14 @@
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use medianame::config::{self, Config};
-use medianame::engine::{self, Mode, Options, Plan};
+use medianame::engine::{self, Candidate, FileResult, Kind, Mode, Options, Plan};
 use medianame::format;
 use medianame::providers::{Catalog, SeriesDb};
 use medianame::rename::{self, Action};
-use std::collections::HashSet;
+use medianame::shell;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::cmp::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -20,6 +23,11 @@ const ORANGE: Color32 = Color32::from_rgb(235, 165, 60);
 const RENAME_FILL: Color32 = Color32::from_rgb(38, 145, 72);
 const SEARCH_FILL: Color32 = Color32::from_rgb(45, 105, 170);
 const TMDB_KEY_URL: &str = "https://www.themoviedb.org/settings/api";
+const LOGO_PNG: &[u8] = include_bytes!("../../assets/medianame.png");
+/// Port local de l'instance unique : un 2e lancement (clic droit sur plusieurs fichiers…)
+/// envoie ses fichiers à la fenêtre déjà ouverte au lieu d'en ouvrir une autre.
+const INSTANCE_PORT: u16 = 47_913;
+const INSTANCE_MAGIC: &str = "medianame-open v1";
 
 enum Status {
     Waiting,
@@ -37,6 +45,14 @@ struct Row {
     modified: Option<SystemTime>,
     status: Status,
     selected: bool,
+    /// résultats de la recherche, pour le choix manuel
+    candidates: Vec<Candidate>,
+    /// résultat utilisé pour le nom proposé
+    chosen: Option<Candidate>,
+    /// plusieurs résultats proches : à vérifier
+    ambiguous: bool,
+    /// choisi à la main
+    manual: bool,
 }
 
 impl Row {
@@ -45,6 +61,14 @@ impl Row {
             Status::Planned(p) | Status::Done(p) => p[0].1.file_name().unwrap_or_default().to_string_lossy().to_string(),
             _ => String::new(),
         }
+    }
+    /// Nom proposé identique au nom actuel.
+    fn unchanged(&self) -> bool {
+        matches!(&self.status, Status::Planned(p) if p.iter().all(|(from, to)| from == to))
+    }
+    /// Prêt à renommer : nom différent et sans conflit.
+    fn renamable(&self, conflicts: &HashMap<u64, String>) -> bool {
+        matches!(self.status, Status::Planned(_)) && !self.unchanged() && !conflicts.contains_key(&self.id)
     }
     fn status_rank(&self) -> u8 {
         match self.status {
@@ -156,10 +180,34 @@ fn sort_header(ui: &mut egui::Ui, text: &str, key: SortKey, current: SortKey, de
 }
 
 enum Msg {
-    Planned(u64, Result<Plan, String>),
+    Planned(u64, FileResult),
+    /// choix manuel appliqué à une ligne
+    Chosen(u64, Result<Plan, String>, Candidate),
+    /// résultats d'une recherche lancée depuis la fenêtre de choix (n° de génération)
+    Candidates(u64, Result<Vec<Candidate>, String>),
+    /// fichiers envoyés par un autre lancement (menu clic droit)
+    AddPaths(Vec<PathBuf>),
     Applied(u64, Result<Plan, String>),
     KeyCheck(Result<(), String>),
     Finished(String),
+}
+
+/// Fenêtre « Choisir la correspondance ».
+struct Chooser {
+    row: u64,
+    file: PathBuf,
+    kind: Kind,
+    /// nom détecté dans le fichier
+    detected: String,
+    query: String,
+    list: Vec<Candidate>,
+    searching: bool,
+    error: Option<String>,
+    /// autres lignes où le même nom a été détecté
+    same: Vec<u64>,
+    apply_same: bool,
+    /// ignore les réponses d'une recherche dépassée
+    generation: u64,
 }
 
 struct App {
@@ -183,6 +231,14 @@ struct App {
     tab: Tab,
     try_template: String,
     try_episode: bool,
+    chooser: Option<Chooser>,
+    generation: u64,
+    /// raison du conflit de nom, par ligne (calculé après chaque recherche)
+    conflicts: HashMap<u64, String>,
+    /// fichiers reçus pendant un traitement, ajoutés ensuite
+    pending: Vec<PathBuf>,
+    shell_registered: bool,
+    logo: Option<egui::TextureHandle>,
 }
 
 impl App {
@@ -210,6 +266,12 @@ impl App {
             tab: Tab::Rename,
             try_template: config::DEFAULT_MOVIE_FORMAT.into(),
             try_episode: false,
+            chooser: None,
+            generation: 0,
+            conflicts: HashMap::new(),
+            pending: Vec::new(),
+            shell_registered: std::env::current_exe().is_ok_and(|e| shell::is_registered(&e)),
+            logo: None,
         }
     }
 
@@ -226,6 +288,10 @@ impl App {
                 file,
                 status: Status::Waiting,
                 selected: false,
+                candidates: Vec::new(),
+                chosen: None,
+                ambiguous: false,
+                manual: false,
             });
             self.next_id += 1;
         }
@@ -310,6 +376,10 @@ impl App {
             .filter(|r| !matches!(r.status, Status::Done(_)))
             .map(|r| {
                 r.status = Status::Waiting;
+                r.candidates.clear();
+                r.chosen = None;
+                r.ambiguous = false;
+                r.manual = false;
                 (r.id, r.file.clone())
             })
             .collect();
@@ -340,6 +410,7 @@ impl App {
         let jobs: Vec<(u64, Plan)> = self
             .rows
             .iter()
+            .filter(|r| !r.unchanged())
             .filter_map(|r| match &r.status {
                 Status::Planned(p) => Some((r.id, p.clone())),
                 _ => None,
@@ -357,19 +428,19 @@ impl App {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let mut targets = HashSet::new();
+            let mut taken = HashSet::new();
             let mut done_all = Vec::new();
             let (mut ok, mut ko) = (0, 0);
             for (i, plan) in jobs {
                 let mut done = Vec::new();
-                let mut err = None;
+                // tout le plan (vidéo + sous-titres) est vérifié avant de toucher au moindre fichier
+                let mut err = rename::check_plan(&plan, &mut taken).err();
                 for (from, to) in plan {
+                    if err.is_some() {
+                        break;
+                    }
                     if from == to {
                         continue;
-                    }
-                    if to.exists() || !targets.insert(to.clone()) {
-                        err = Some(format!("la destination existe déjà : {}", to.display()));
-                        break;
                     }
                     match rename::apply(action, &from, &to) {
                         Ok(()) => done.push((from, to)),
@@ -437,12 +508,42 @@ impl App {
             match msg {
                 Msg::Planned(i, r) => {
                     if let Some(row) = self.rows.iter_mut().find(|r| r.id == i) {
+                        row.status = match r.plan {
+                            Ok(p) => Status::Planned(p),
+                            Err(e) => Status::Skipped(e),
+                        };
+                        row.candidates = r.candidates;
+                        row.chosen = r.chosen;
+                        row.ambiguous = r.ambiguous;
+                        row.manual = false;
+                    }
+                    self.refresh_conflicts();
+                }
+                Msg::Chosen(i, r, c) => {
+                    if let Some(row) = self.rows.iter_mut().find(|r| r.id == i) {
                         row.status = match r {
                             Ok(p) => Status::Planned(p),
                             Err(e) => Status::Skipped(e),
                         };
+                        row.chosen = Some(c);
+                        row.ambiguous = false;
+                        row.manual = true;
+                    }
+                    self.refresh_conflicts();
+                }
+                Msg::Candidates(g, r) => {
+                    if let Some(ch) = self.chooser.as_mut().filter(|c| c.generation == g) {
+                        ch.searching = false;
+                        match r {
+                            Ok(l) => {
+                                ch.error = l.is_empty().then(|| "Aucun résultat.".to_string());
+                                ch.list = l;
+                            }
+                            Err(e) => ch.error = Some(e),
+                        }
                     }
                 }
+                Msg::AddPaths(paths) => self.pending.extend(paths),
                 Msg::Applied(i, r) => {
                     if let Some(row) = self.rows.iter_mut().find(|r| r.id == i) {
                         row.status = match r {
@@ -450,6 +551,7 @@ impl App {
                             Err(e) => Status::Failed(e),
                         };
                     }
+                    self.conflicts.remove(&i);
                 }
                 Msg::KeyCheck(r) => {
                     self.key_status = Some(match r {
@@ -465,6 +567,214 @@ impl App {
                     self.status = s;
                 }
             }
+        }
+    }
+
+    /// Repère, avant de renommer, les lignes dont le nom proposé existe déjà ou est pris
+    /// par une autre ligne : elles seront ignorées (jamais d'écrasement).
+    fn refresh_conflicts(&mut self) {
+        self.conflicts.clear();
+        let mut taken = HashSet::new();
+        for r in &self.rows {
+            if let Status::Planned(p) = &r.status {
+                if let Err(why) = rename::check_plan(p, &mut taken) {
+                    self.conflicts.insert(r.id, why);
+                }
+            }
+        }
+    }
+
+    fn open_chooser(&mut self, i: usize, ctx: &egui::Context) {
+        let row = &self.rows[i];
+        if matches!(row.status, Status::Done(_) | Status::Waiting) || self.busy > 0 {
+            return;
+        }
+        let det = engine::detect(&row.file, self.mode);
+        let (kind, detected) = match &det {
+            Some(d) => (d.kind(), d.query().to_string()),
+            None => (Kind::Movie, String::new()),
+        };
+        let same = if detected.is_empty() {
+            Vec::new()
+        } else {
+            self.rows
+                .iter()
+                .filter(|r| r.id != row.id && !matches!(r.status, Status::Done(_)))
+                .filter(|r| {
+                    engine::detect(&r.file, self.mode)
+                        .is_some_and(|d| d.kind() == kind && d.query().eq_ignore_ascii_case(&detected))
+                })
+                .map(|r| r.id)
+                .collect()
+        };
+        let query = if detected.is_empty() {
+            row.file.file_stem().unwrap_or_default().to_string_lossy().to_string()
+        } else {
+            detected.clone()
+        };
+        let need_search = row.candidates.is_empty();
+        self.chooser = Some(Chooser {
+            row: row.id,
+            file: row.file.clone(),
+            kind,
+            detected,
+            query,
+            list: row.candidates.clone(),
+            searching: false,
+            error: None,
+            same,
+            apply_same: true,
+            generation: 0,
+        });
+        if need_search {
+            self.chooser_search(ctx);
+        }
+    }
+
+    fn chooser_search(&mut self, ctx: &egui::Context) {
+        let Some(ch) = self.chooser.as_mut() else { return };
+        let query = ch.query.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.generation += 1;
+        ch.generation = self.generation;
+        ch.searching = true;
+        ch.error = None;
+        let (g, kind) = (ch.generation, ch.kind);
+        let (key, lang, db) = (self.cfg.effective_key(), self.cfg.lang.clone(), self.cfg.effective_db());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let res = Catalog::new(key, lang, db)
+                .and_then(|mut cat| engine::candidates(&mut cat, kind, &query, None))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Candidates(g, res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Applique le résultat choisi à la ligne (et aux lignes du même nom si demandé).
+    fn choose(&mut self, c: Candidate, ctx: &egui::Context) {
+        let Some(ch) = self.chooser.take() else { return };
+        let mut ids = vec![ch.row];
+        if ch.apply_same {
+            ids.extend(&ch.same);
+        }
+        let jobs: Vec<(u64, PathBuf)> = self
+            .rows
+            .iter_mut()
+            .filter(|r| ids.contains(&r.id))
+            .map(|r| {
+                r.status = Status::Waiting;
+                (r.id, r.file.clone())
+            })
+            .collect();
+        self.busy += 1;
+        self.status = format!("« {} » appliqué à {} fichier(s)…", c.label(), jobs.len());
+        let (key, lang, db, opts) = (self.cfg.effective_key(), self.cfg.lang.clone(), self.cfg.effective_db(), self.options());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut cat = match Catalog::new(key, lang, db) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(Msg::Finished(format!("Erreur : {e:#}")));
+                    return;
+                }
+            };
+            for (i, f) in jobs {
+                let _ = tx.send(Msg::Chosen(i, engine::plan_with(&mut cat, &f, &opts, &c), c.clone()));
+                ctx.request_repaint();
+            }
+            let _ = tx.send(Msg::Finished("Choix appliqué. Vérifie les noms puis clique « Renommer ».".into()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn chooser_ui(&mut self, ctx: &egui::Context) {
+        let Some(ch) = self.chooser.as_mut() else { return };
+        let current = self.rows.iter().find(|r| r.id == ch.row).and_then(|r| r.chosen.as_ref()).map(|c| c.url());
+        let mut open = true;
+        let (mut search, mut picked, mut ignore, mut close) = (false, None, false, false);
+        egui::Window::new("Choisir la correspondance")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(720.0)
+            .default_height(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(ch.file.file_name().unwrap_or_default().to_string_lossy()).strong());
+                if !ch.detected.is_empty() {
+                    ui.weak(format!("Nom détecté : « {} »", ch.detected));
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let before = ch.kind;
+                    ui.radio_value(&mut ch.kind, Kind::Movie, "Film");
+                    ui.radio_value(&mut ch.kind, Kind::Series, "Série");
+                    search |= before != ch.kind;
+                    let r = ui.add(egui::TextEdit::singleline(&mut ch.query).desired_width(360.0).hint_text("titre à chercher"));
+                    search |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    search |= ui.button("🔍 Chercher").clicked();
+                    if ch.searching {
+                        ui.spinner();
+                    }
+                });
+                if let Some(e) = &ch.error {
+                    ui.colored_label(RED, e);
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::Grid::new("candidates").striped(true).num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
+                        for c in &ch.list {
+                            let is_current = current.as_deref() == Some(c.url().as_str());
+                            if ui.button(if is_current { "✔ Choisi" } else { "Choisir" }).clicked() {
+                                picked = Some(c.clone());
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_min_width(400.0);
+                                ui.add(egui::Label::new(RichText::new(title_year(c)).strong()).extend());
+                                if let Some(o) = c.original() {
+                                    ui.add(egui::Label::new(RichText::new(o).weak()).extend());
+                                }
+                            });
+                            let color = if c.score >= 0.9 { GREEN } else if c.score >= 0.6 { ORANGE } else { RED };
+                            ui.colored_label(color, format!("{:.0} %", c.score.min(1.0) * 100.0))
+                                .on_hover_text("Ressemblance avec le nom détecté");
+                            ui.hyperlink_to("fiche ↗", c.url());
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.separator();
+                if !ch.same.is_empty() {
+                    ui.checkbox(
+                        &mut ch.apply_same,
+                        format!("Appliquer aussi aux {} autre(s) fichier(s) détecté(s) comme « {} »", ch.same.len(), ch.detected),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Ignorer ce fichier").on_hover_text("Il ne sera pas renommé").clicked() {
+                        ignore = true;
+                    }
+                    if ui.button("Fermer").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if search {
+            self.chooser_search(ctx);
+        } else if let Some(c) = picked {
+            self.choose(c, ctx);
+        } else if ignore {
+            let id = self.chooser.take().map(|c| c.row);
+            if let Some(row) = self.rows.iter_mut().find(|r| Some(r.id) == id) {
+                row.status = Status::Skipped("ignoré à la main".into());
+                row.ambiguous = false;
+            }
+            self.refresh_conflicts();
+        } else if close || !open {
+            self.chooser = None;
         }
     }
 
@@ -583,6 +893,31 @@ impl App {
             ui.weak("Survole un modèle pour voir les variables. Liste complète, exemples et aperçu :");
             if ui.link("onglet « Aide nommage »").clicked() {
                 self.tab = Tab::Help;
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            let mut on = self.shell_registered;
+            if ui
+                .checkbox(&mut on, format!("Menu clic droit de l'Explorateur (« {} »)", shell::MENU_TEXT))
+                .on_hover_text(
+                    "Sur les vidéos, les dossiers et le fond d'un dossier ouvert.\n\
+                     Windows 11 : dans « Afficher d'autres options » (ou Maj+clic droit).",
+                )
+                .changed()
+            {
+                let res = if on {
+                    std::env::current_exe().map_err(anyhow::Error::from).and_then(|e| shell::register(&e))
+                } else {
+                    shell::unregister()
+                };
+                match res {
+                    Ok(()) => {
+                        self.shell_registered = on;
+                        self.status = if on { "Entrée ajoutée au menu clic droit." } else { "Entrée retirée du menu clic droit." }.into();
+                    }
+                    Err(e) => self.status = format!("Menu clic droit : {e:#}"),
+                }
             }
         });
         if changed {
@@ -744,6 +1079,8 @@ impl App {
         let (key, desc) = (self.sort_key, self.sort_desc);
         let mut clicked = None;
         let mut remove = None;
+        let mut choose = None;
+        let conflicts = &self.conflicts;
         let mut header_click = None;
         let rows = &self.rows;
         let text_color = ui.visuals().text_color();
@@ -756,6 +1093,7 @@ impl App {
             .column(Column::initial(420.0).at_least(150.0).clip(true))
             .column(Column::remainder().at_least(200.0).clip(true))
             .column(Column::exact(70.0))
+            .column(Column::exact(28.0))
             .column(Column::exact(24.0))
             .header(24.0, |mut h| {
                 h.col(|_| {});
@@ -775,6 +1113,7 @@ impl App {
                     }
                 });
                 h.col(|_| {});
+                h.col(|_| {});
             })
             .body(|body| {
                 body.rows(24.0, rows.len(), |mut row| {
@@ -782,14 +1121,21 @@ impl App {
                     let r = &rows[i];
                     row.set_selected(r.selected);
                     let name = r.file.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let conflict = conflicts.get(&r.id);
                     row.col(|ui| {
-                        let (icon, color) = match r.status {
-                            Status::Waiting => ("•", Color32::GRAY),
-                            Status::Planned(_) => ("➡", ORANGE),
-                            Status::Skipped(_) | Status::Failed(_) => ("✖", RED),
-                            Status::Done(_) => ("✔", GREEN),
+                        let (icon, color, tip) = match r.status {
+                            Status::Waiting => ("•", Color32::GRAY, "En attente"),
+                            Status::Planned(_) if r.unchanged() => ("=", Color32::GRAY, "Déjà bien nommé"),
+                            Status::Planned(_) if conflict.is_some() => ("⚠", RED, "Conflit de nom : ne sera pas renommé"),
+                            Status::Planned(_) if r.ambiguous => {
+                                ("⚠", ORANGE, "Plusieurs résultats proches : vérifie (double-clic pour choisir)")
+                            }
+                            Status::Planned(_) if r.manual => ("✋", SEARCH_FILL, "Choisi à la main"),
+                            Status::Planned(_) => ("➡", ORANGE, "Prêt à renommer"),
+                            Status::Skipped(_) | Status::Failed(_) => ("✖", RED, "Ignoré"),
+                            Status::Done(_) => ("✔", GREEN, "Renommé"),
                         };
-                        ui.add(egui::Label::new(RichText::new(icon).color(color)).selectable(false));
+                        ui.add(egui::Label::new(RichText::new(icon).color(color)).selectable(false)).on_hover_text(tip);
                     });
                     row.col(|ui| {
                         ui.add(egui::Label::new(&name).selectable(false))
@@ -805,9 +1151,23 @@ impl App {
                             if p.len() > 1 {
                                 text += &format!("   (+{} sous-titre(s))", p.len() - 1);
                             }
-                            let color = if matches!(r.status, Status::Done(_)) { GREEN } else { text_color };
-                            ui.add(egui::Label::new(RichText::new(text).color(color)).selectable(false))
-                                .on_hover_text(to.display().to_string());
+                            if let Some(why) = conflict {
+                                text = format!("{text}   — {why}");
+                            }
+                            let color = match (&r.status, conflict) {
+                                (Status::Done(_), _) => GREEN,
+                                (_, Some(_)) => RED,
+                                _ => text_color,
+                            };
+                            let mut tip = to.display().to_string();
+                            if let Some(c) = &r.chosen {
+                                tip += &format!("\nCorrespondance : {} ({:.0} %)", c.label(), c.score.min(1.0) * 100.0);
+                            }
+                            if r.ambiguous {
+                                let alt: Vec<String> = r.candidates.iter().skip(1).take(3).map(|c| c.label()).collect();
+                                tip += &format!("\nAutres résultats proches : {}", alt.join(" ; "));
+                            }
+                            ui.add(egui::Label::new(RichText::new(text).color(color)).selectable(false)).on_hover_text(tip);
                         }
                         Status::Skipped(e) | Status::Failed(e) => {
                             ui.add(egui::Label::new(RichText::new(e).color(RED)).selectable(false)).on_hover_text(e);
@@ -817,11 +1177,25 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(human_size(r.size)).weak()).selectable(false));
                     });
                     row.col(|ui| {
+                        let can = matches!(r.status, Status::Planned(_) | Status::Skipped(_) | Status::Failed(_));
+                        if can
+                            && ui
+                                .small_button("🔍")
+                                .on_hover_text("Choisir la correspondance (ou double-clic sur la ligne)")
+                                .clicked()
+                        {
+                            choose = Some(i);
+                        }
+                    });
+                    row.col(|ui| {
                         if ui.small_button("✖").on_hover_text("Retirer de la liste (le fichier n'est pas supprimé)").clicked() {
                             remove = Some(i);
                         }
                     });
-                    if remove != Some(i) && row.response().clicked() {
+                    let resp = row.response();
+                    if resp.double_clicked() {
+                        choose = Some(i);
+                    } else if remove != Some(i) && choose != Some(i) && resp.clicked() {
                         clicked = Some(i);
                     }
                 });
@@ -844,7 +1218,12 @@ impl App {
             if self.busy == 0 {
                 self.rows.remove(i);
                 self.anchor = None;
+                self.refresh_conflicts();
             }
+        }
+        if let Some(i) = choose {
+            let ctx = ui.ctx().clone();
+            self.open_chooser(i, &ctx);
         }
     }
 }
@@ -852,6 +1231,18 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        if self.busy == 0 && !self.pending.is_empty() {
+            let paths = std::mem::take(&mut self.pending);
+            self.add_paths(paths);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.logo.is_none() {
+            if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO_PNG) {
+                let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+                self.logo = Some(ctx.load_texture("logo", img, egui::TextureOptions::LINEAR));
+            }
+        }
 
         // glisser-déposer
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
@@ -863,6 +1254,9 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("settings").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                if let Some(logo) = &self.logo {
+                    ui.add(egui::Image::new((logo.id(), egui::vec2(28.0, 28.0))));
+                }
                 ui.heading("medianame");
                 ui.weak("renommer films et séries");
                 ui.add_space(24.0);
@@ -879,7 +1273,7 @@ impl eframe::App for App {
         });
 
         // raccourcis clavier (sauf pendant la saisie dans un champ texte)
-        if !ctx.wants_keyboard_input() && !self.rows.is_empty() {
+        if !ctx.wants_keyboard_input() && !self.rows.is_empty() && self.chooser.is_none() {
             let (select_all, delete, escape) = ctx.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::A),
@@ -956,7 +1350,7 @@ impl eframe::App for App {
                 }
                 ui.label(&self.status);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let planned = self.rows.iter().filter(|r| matches!(r.status, Status::Planned(_))).count();
+                    let planned = self.rows.iter().filter(|r| r.renamable(&self.conflicts)).count();
                     let rename_btn = egui::Button::new(
                         RichText::new(format!("✔  RENOMMER  ({planned})")).size(20.0).strong().color(Color32::WHITE),
                     )
@@ -983,6 +1377,8 @@ impl eframe::App for App {
             ui.add_space(6.0);
         });
 
+        self.chooser_ui(ctx);
+
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.tab == Tab::Help {
                 self.help_ui(ui);
@@ -1001,22 +1397,97 @@ impl eframe::App for App {
     }
 }
 
+/// Titre + année d'un résultat.
+fn title_year(c: &Candidate) -> String {
+    match c.year() {
+        Some(y) => format!("{} ({y})", c.title()),
+        None => c.title().to_string(),
+    }
+}
+
+fn absolute(p: PathBuf) -> PathBuf {
+    std::path::absolute(&p).unwrap_or(p)
+}
+
+/// Envoie les fichiers à une fenêtre medianame déjà ouverte. Faux s'il n'y en a pas.
+fn forward_to_running(paths: &[PathBuf]) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], INSTANCE_PORT));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)) else { return false };
+    let mut msg = format!("{INSTANCE_MAGIC}\n");
+    for p in paths {
+        msg += &format!("{}\n", p.display());
+    }
+    s.write_all(msg.as_bytes()).is_ok()
+}
+
+/// Reçoit les fichiers des lancements suivants (ex. clic droit sur 20 vidéos = 20 lancements).
+fn listen(listener: TcpListener, tx: Sender<Msg>, ctx: egui::Context) {
+    for stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut buf = String::new();
+        if stream.take(1 << 20).read_to_string(&mut buf).is_err() {
+            continue;
+        }
+        let mut lines = buf.lines();
+        if lines.next() != Some(INSTANCE_MAGIC) {
+            continue;
+        }
+        let paths: Vec<PathBuf> = lines.map(PathBuf::from).filter(|p| p.exists()).collect();
+        if !paths.is_empty() {
+            let _ = tx.send(Msg::AddPaths(paths));
+            ctx.request_repaint();
+        }
+    }
+}
+
 fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("medianame")
-            .with_inner_size([1150.0, 720.0])
-            .with_min_inner_size([800.0, 450.0])
-            .with_drag_and_drop(true),
-        ..Default::default()
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+
+    // appelé par l'installateur
+    if let Some(flag) = args.first().and_then(|a| a.to_str()) {
+        let res = match flag {
+            "--register-shell" => {
+                Some(std::env::current_exe().map_err(anyhow::Error::from).and_then(|e| shell::register(&e)))
+            }
+            "--unregister-shell" => Some(shell::unregister()),
+            _ => None,
+        };
+        if let Some(r) = res {
+            std::process::exit(if r.is_ok() { 0 } else { 1 });
+        }
+    }
+
+    let args: Vec<PathBuf> = args.into_iter().map(absolute).collect();
+    // instance unique : si une fenêtre est déjà ouverte, on lui confie les fichiers
+    let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], INSTANCE_PORT))) {
+        Ok(l) => Some(l),
+        Err(_) if !args.is_empty() && forward_to_running(&args) => return Ok(()),
+        Err(_) => None,
     };
-    eframe::run_native("medianame", options, Box::new(|_cc| {
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("medianame")
+        .with_inner_size([1150.0, 720.0])
+        .with_min_inner_size([800.0, 450.0])
+        .with_drag_and_drop(true);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO_PNG) {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native(
+        "medianame",
+        options,
+        Box::new(move |cc| {
             let mut app = App::new();
-            // fichiers/dossiers passés en argument (ou glissés sur l'exe)
-            let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+            if let Some(l) = listener {
+                let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
+                std::thread::spawn(move || listen(l, tx, ctx));
+            }
+            // fichiers/dossiers passés en argument (clic droit, ou glissés sur l'exe)
             if !args.is_empty() {
                 app.add_paths(args);
             }
             Ok(Box::new(app))
-        }))
+        }),
+    )
 }

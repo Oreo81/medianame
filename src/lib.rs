@@ -10,5 +10,6 @@ pub mod mediainfo;
 pub mod providers;
 pub mod release;
 pub mod rename;
+pub mod shell;
 pub mod similarity;
 pub mod sxe;

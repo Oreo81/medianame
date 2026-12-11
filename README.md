@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/medianame.png" width="128" alt="logo medianame"></p>
+
 # medianame
 
 Renomme films et épisodes de séries d'après **TMDb** (films + séries, titres en français)
@@ -42,6 +44,31 @@ setx TMDB_API_KEY "ta_cle"   # clé v3 ou jeton v4 (« eyJ… »), puis rouvre l
 clique **Chercher les noms**, vérifie la colonne « Nouveau nom », puis **Renommer**.
 **Annuler le dernier renommage** remet tout en place.
 
+### Choisir la bonne correspondance
+
+Quand plusieurs résultats se ressemblent (ex. « The Office » 2001 et 2005 sans année dans
+le nom), la ligne est marquée **⚠** en orange. Double-clic sur la ligne (ou bouton 🔍) :
+la liste des résultats s'affiche avec leur ressemblance et un lien vers la fiche TMDb/TVmaze.
+On peut aussi relancer une recherche avec un autre titre, ou basculer Film/Série. Le choix
+s'applique d'un coup à tous les épisodes de la même série (case à cocher). Les fichiers
+non trouvés ou trop éloignés (✖) peuvent aussi être corrigés ainsi.
+
+### Menu clic droit de l'Explorateur
+
+L'installateur propose d'ajouter **Renommer avec medianame** au clic droit sur les vidéos,
+les dossiers et le fond d'un dossier ouvert (version portable : case à cocher dans
+**Réglages**). Plusieurs fichiers sélectionnés arrivent dans une seule fenêtre ; s'il y en a
+déjà une d'ouverte, ils s'y ajoutent. Sous Windows 11, l'entrée est dans
+« Afficher d'autres options » (ou Maj+clic droit).
+
+### Aucun fichier n'est écrasé
+
+Avant de renommer, chaque vidéo et ses sous-titres sont vérifiés ensemble : si une
+destination existe déjà, ou si deux fichiers du lot donneraient le même nom (sans tenir
+compte des majuscules, comme Windows), la ligne est marquée **⚠** en rouge et ignorée en
+entier. Les opérations elles-mêmes refusent d'écraser (déplacement et copie Windows sans
+remplacement), même si un fichier apparaît entre-temps.
+
 La clé TMDb se colle dans **Réglages et clé TMDb** en haut de la fenêtre (bouton *Tester*
 pour la vérifier). Elle est enregistrée avec les autres réglages dans
 `%APPDATA%\medianame\config.json`, que la ligne de commande utilise aussi.
@@ -62,7 +89,9 @@ medianame history    # historique (%APPDATA%\medianame\history.jsonl)
 medianame parse D:\Telechargements   # ce qui est détecté, sans connexion
 ```
 
-Options utiles : `--mode movie|tv` (forcer le type ; `tv` accepte aussi les numéros
+Options utiles : `--interactive` / `-i` (demande quel résultat choisir quand plusieurs se
+ressemblent ou que le meilleur est trop éloigné ; on peut taper un autre titre à chercher,
+et le choix vaut pour tous les épisodes de la même série), `--mode movie|tv` (forcer le type ; `tv` accepte aussi les numéros
 seuls comme « One Piece - 1071 »), `--db tvmaze|tmdb`, `--lang en-US`, `--min-score 0.5`.
 
 Les sous-titres à côté de la vidéo (`Film.srt`, `Film.fr.srt`…) suivent automatiquement.
@@ -90,4 +119,6 @@ en-têtes MKV/MP4, sans MediaInfo ; pour les autres formats (AVI…), d'après l
 | `src/similarity.rs` | similarité (tri-grammes) | approche de `NameSimilarityMetric.java` |
 | `src/providers.rs` | TMDb, TVmaze | original |
 | `src/format.rs` | modèles de nommage | original |
-| `src/rename.rs` | actions + historique/annulation | original |
+| `src/rename.rs` | actions sans écrasement + historique/annulation | original |
+| `src/shell.rs` | menu clic droit de l'Explorateur | original |
+| `assets/` | logo (`make_icon.py` le régénère) | original |

@@ -19,6 +19,7 @@ DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 OutputDir=..\dist
 OutputBaseFilename=medianame-setup-{#MyAppVersion}
+SetupIconFile=..\assets\medianame.ico
 UninstallDisplayIcon={app}\medianame-gui.exe
 Compression=lzma2
 SolidCompression=yes
@@ -34,6 +35,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "contextmenu"; Description: "Ajouter « Renommer avec medianame » au menu clic droit de l'Explorateur"; GroupDescription: "Intégration :"
 
 [Files]
 Source: "..\target\release\medianame-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -46,4 +48,9 @@ Name: "{autoprograms}\medianame"; Filename: "{app}\medianame-gui.exe"
 Name: "{autodesktop}\medianame"; Filename: "{app}\medianame-gui.exe"; Tasks: desktopicon
 
 [Run]
+; menu clic droit, pour l'utilisateur qui installe (HKCU) ; désactivable dans les Réglages
+Filename: "{app}\medianame-gui.exe"; Parameters: "--register-shell"; Tasks: contextmenu; Flags: runhidden runasoriginaluser waituntilterminated
 Filename: "{app}\medianame-gui.exe"; Description: "{cm:LaunchProgram,medianame}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\medianame-gui.exe"; Parameters: "--unregister-shell"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterShell"

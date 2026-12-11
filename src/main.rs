@@ -3,11 +3,12 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use medianame::config::Config;
-use medianame::engine::{self, Mode, Options};
+use medianame::engine::{self, Candidate, Detected, Kind, Mode, Options};
 use medianame::format;
 use medianame::providers::{Catalog, SeriesDb};
 use medianame::rename::{self, Action};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -44,6 +45,9 @@ enum Cmd {
         /// Similarité minimale (0 à 1) entre le nom détecté et le résultat de la base
         #[arg(long, default_value_t = 0.6)]
         min_score: f32,
+        /// Demande lequel choisir quand plusieurs résultats sont proches ou trop éloignés
+        #[arg(long, short)]
+        interactive: bool,
     },
     /// Montre ce que medianame comprend des noms de fichiers, sans connexion
     Parse {
@@ -77,7 +81,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Rename { paths, action, mode, db, lang, movie_format, series_format, output, min_score } => {
+        Cmd::Rename { paths, action, mode, db, lang, movie_format, series_format, output, min_score, interactive } => {
             // les réglages de l'interface servent de valeurs par défaut
             let cfg = Config::load();
             let db = db.unwrap_or(cfg.effective_db());
@@ -96,13 +100,41 @@ fn main() -> Result<()> {
                 println!("aucune vidéo trouvée");
                 return Ok(());
             }
-            let mut targets = HashSet::new();
+            let mut taken = HashSet::new();
             let mut done = Vec::new();
             let (mut ok, mut skipped) = (0, 0);
+            // choix manuels déjà faits, par nom détecté : on ne redemande pas pour chaque épisode
+            let mut choices: HashMap<(Kind, String), Option<Candidate>> = HashMap::new();
 
             for f in files {
                 let label = f.file_name().unwrap_or_default().to_string_lossy().to_string();
-                let plan = match engine::plan_file(&mut cat, &f, &opts) {
+                let res = engine::plan_file(&mut cat, &f, &opts);
+                let unsure = res.ambiguous || (res.plan.is_err() && !res.candidates.is_empty());
+                let plan = match engine::detect(&f, mode) {
+                    Some(det) if interactive && unsure => {
+                        let key = (det.kind(), det.query().to_lowercase());
+                        let choice = match choices.get(&key) {
+                            Some(c) => c.clone(),
+                            None => {
+                                let c = ask(&mut cat, &label, &det, res.candidates)?;
+                                choices.insert(key, c.clone());
+                                c
+                            }
+                        };
+                        match choice {
+                            Some(c) => engine::plan_with(&mut cat, &f, &opts, &c),
+                            None => Err("ignoré à la demande".into()),
+                        }
+                    }
+                    _ => {
+                        if res.ambiguous && res.plan.is_ok() {
+                            let alt: Vec<String> = res.candidates.iter().skip(1).take(3).map(|c| c.label()).collect();
+                            println!("[à vérifier] {label} : autres résultats proches : {} (--interactive pour choisir)", alt.join(" ; "));
+                        }
+                        res.plan
+                    }
+                };
+                let plan = match plan {
                     Ok(p) => p,
                     Err(why) => {
                         println!("[ignoré] {label} : {why}");
@@ -110,15 +142,19 @@ fn main() -> Result<()> {
                         continue;
                     }
                 };
+                if plan.iter().all(|(from, to)| from == to) {
+                    println!("[inchangé] {label}");
+                    continue;
+                }
+                // tout le plan (vidéo + sous-titres) est vérifié avant de toucher au moindre fichier
+                if let Err(why) = rename::check_plan(&plan, &mut taken) {
+                    println!("[ignoré] {label} : {why}");
+                    skipped += 1;
+                    continue;
+                }
                 for (from, to) in plan {
                     let from_name = from.file_name().unwrap_or_default().to_string_lossy().to_string();
                     if from == to {
-                        println!("[inchangé] {from_name}");
-                        continue;
-                    }
-                    if to.exists() || !targets.insert(to.clone()) {
-                        println!("[ignoré] {from_name} : la destination existe déjà ({})", to.display());
-                        skipped += 1;
                         continue;
                     }
                     match rename::apply(action, &from, &to) {
@@ -140,6 +176,38 @@ fn main() -> Result<()> {
                 println!("C'était une simulation. Relance avec --action move pour appliquer.");
             }
             Ok(())
+        }
+    }
+}
+
+/// Demande à l'utilisateur quel résultat utiliser. `None` : ignorer ce fichier.
+fn ask(cat: &mut Catalog, label: &str, det: &Detected, mut list: Vec<Candidate>) -> Result<Option<Candidate>> {
+    let stdin = std::io::stdin();
+    println!("\n{label}");
+    println!("  détecté : « {} »{}", det.query(), det.year().map(|y| format!(" ({y})")).unwrap_or_default());
+    loop {
+        if list.is_empty() {
+            println!("  aucun résultat.");
+        }
+        for (i, c) in list.iter().enumerate() {
+            println!("  {:>2}) {}   [score {:.2}]  {}", i + 1, c.label(), c.score, c.url());
+        }
+        print!("  Numéro, 0 pour ignorer, ou un autre titre à chercher : ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            return Ok(None); // fin de l'entrée
+        }
+        let line = line.trim();
+        match line.parse::<usize>() {
+            Ok(0) => return Ok(None),
+            Ok(n) if n <= list.len() => return Ok(Some(list.swap_remove(n - 1))),
+            Ok(_) => println!("  numéro hors liste"),
+            Err(_) if line.is_empty() => {}
+            Err(_) => match engine::candidates(cat, det.kind(), line, None) {
+                Ok(l) => list = l,
+                Err(e) => println!("  recherche impossible : {e:#}"),
+            },
         }
     }
 }

@@ -2,7 +2,7 @@
 //! fichier -> détection -> recherche dans la base -> nouveau chemin (+ sous-titres).
 
 use crate::format::{self, Bindings};
-use crate::providers::Catalog;
+use crate::providers::{Catalog, Movie, Series, SeriesDb};
 use crate::{mediainfo, release, similarity, sxe};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -116,18 +116,6 @@ fn score(query: &str, qyear: Option<i32>, names: &[&str], year: Option<i32>) -> 
     base + bonus
 }
 
-/// Le meilleur candidat ; à score égal, l'ordre de la base (popularité) l'emporte.
-fn best<T>(items: Vec<T>, f: impl Fn(&T) -> f32) -> Option<(T, f32)> {
-    let mut best: Option<(T, f32)> = None;
-    for it in items {
-        let s = f(&it);
-        if best.as_ref().is_none_or(|(_, b)| s > *b) {
-            best = Some((it, s));
-        }
-    }
-    best
-}
-
 fn ny(name: &str, year: Option<i32>) -> String {
     match year {
         Some(y) => format!("{name} ({y})"),
@@ -135,22 +123,139 @@ fn ny(name: &str, year: Option<i32>) -> String {
     }
 }
 
-/// Chemin relatif proposé (sans extension), ou la raison du refus.
-fn resolve(cat: &mut Catalog, det: &Detected, o: &Options, extra: &Bindings) -> Result<std::result::Result<PathBuf, String>> {
-    let mut b = extra.clone();
-    match det {
-        Detected::Movie { query, year } => {
-            let list = cat.search_movie(query, *year)?;
-            let Some((m, sc)) = best(list, |m| {
+/// Nombre maximal de propositions gardées pour le choix manuel.
+const MAX_CANDIDATES: usize = 12;
+/// Deux résultats plus proches que cet écart de score sont jugés ambigus.
+const AMBIGUITY_GAP: f32 = 0.05;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Movie,
+    Series,
+}
+
+#[derive(Debug, Clone)]
+pub enum Match {
+    Movie(Movie),
+    Series(Series, SeriesDb),
+}
+
+/// Un résultat de recherche, avec sa similarité au nom détecté.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub m: Match,
+    pub score: f32,
+}
+
+impl Candidate {
+    pub fn title(&self) -> &str {
+        match &self.m {
+            Match::Movie(m) => &m.title,
+            Match::Series(s, _) => &s.name,
+        }
+    }
+    pub fn original(&self) -> Option<&str> {
+        let o = match &self.m {
+            Match::Movie(m) => m.original_title.as_deref(),
+            Match::Series(s, _) => s.original_name.as_deref(),
+        };
+        o.filter(|o| *o != self.title())
+    }
+    pub fn year(&self) -> Option<i32> {
+        match &self.m {
+            Match::Movie(m) => m.year,
+            Match::Series(s, _) => s.year,
+        }
+    }
+    pub fn id(&self) -> u64 {
+        match &self.m {
+            Match::Movie(m) => m.id,
+            Match::Series(s, _) => s.id,
+        }
+    }
+    /// « Titre (Année) — Titre original »
+    pub fn label(&self) -> String {
+        let mut l = ny(self.title(), self.year());
+        if let Some(o) = self.original() {
+            l += &format!(" — {o}");
+        }
+        l
+    }
+    /// Fiche sur le site de la base, pour vérifier.
+    pub fn url(&self) -> String {
+        match &self.m {
+            Match::Movie(m) => format!("https://www.themoviedb.org/movie/{}", m.id),
+            Match::Series(s, SeriesDb::Tmdb) => format!("https://www.themoviedb.org/tv/{}", s.id),
+            Match::Series(s, SeriesDb::Tvmaze) => format!("https://www.tvmaze.com/shows/{}", s.id),
+        }
+    }
+}
+
+impl Detected {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Detected::Movie { .. } => Kind::Movie,
+            Detected::Episode { .. } => Kind::Series,
+        }
+    }
+    pub fn query(&self) -> &str {
+        match self {
+            Detected::Movie { query, .. } | Detected::Episode { query, .. } => query,
+        }
+    }
+    pub fn year(&self) -> Option<i32> {
+        match self {
+            Detected::Movie { year, .. } | Detected::Episode { year, .. } => *year,
+        }
+    }
+}
+
+/// Cherche `query` dans la base et renvoie les résultats, du plus ressemblant au moins
+/// ressemblant (à score égal, l'ordre de la base — la popularité — est conservé).
+pub fn candidates(cat: &mut Catalog, kind: Kind, query: &str, year: Option<i32>) -> Result<Vec<Candidate>> {
+    let mut list: Vec<Candidate> = match kind {
+        Kind::Movie => cat
+            .search_movie(query, year)?
+            .into_iter()
+            .map(|m| {
                 let mut names = vec![m.title.as_str()];
                 names.extend(m.original_title.as_deref());
-                score(query, *year, &names, m.year)
-            }) else {
-                return Ok(Err(format!("aucun film trouvé pour « {query} »")));
-            };
-            if sc < o.min_score {
-                return Ok(Err(format!("meilleur résultat trop éloigné : « {} » (score {sc:.2})", m.title)));
-            }
+                let score = score(query, year, &names, m.year);
+                Candidate { m: Match::Movie(m), score }
+            })
+            .collect(),
+        Kind::Series => {
+            let db = cat.series_db;
+            cat.search_series(query)?
+                .into_iter()
+                .map(|s| {
+                    let mut names = vec![s.name.as_str()];
+                    names.extend(s.original_name.as_deref());
+                    let score = score(query, year, &names, s.year);
+                    Candidate { m: Match::Series(s, db), score }
+                })
+                .collect()
+        }
+    };
+    list.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    list.truncate(MAX_CANDIDATES);
+    Ok(list)
+}
+
+/// Le meilleur résultat est-il trop proche d'un autre résultat différent ?
+/// (ex. « The Office » 2001 et 2005 sans année dans le nom du fichier)
+pub fn is_ambiguous(list: &[Candidate]) -> bool {
+    match list {
+        [a, b, ..] => a.score - b.score < AMBIGUITY_GAP && a.label() != b.label(),
+        _ => false,
+    }
+}
+
+/// Chemin relatif proposé (sans extension) pour un résultat donné, ou la raison du refus.
+fn render(cat: &mut Catalog, det: &Detected, c: &Candidate, o: &Options, extra: &Bindings) -> Result<std::result::Result<PathBuf, String>> {
+    let mut b = extra.clone();
+    match &c.m {
+        Match::Movie(m) => {
             b.insert("n", m.title.clone());
             b.insert("y", m.year.map(|y| y.to_string()).unwrap_or_default());
             b.insert("ny", ny(&m.title, m.year));
@@ -158,21 +263,16 @@ fn resolve(cat: &mut Catalog, det: &Detected, o: &Options, extra: &Bindings) -> 
             b.insert("db", "TMDb".into());
             Ok(Ok(format::render(&o.movie_format, &b)?))
         }
-        Detected::Episode { query, year, eps } => {
-            let list = cat.search_series(query)?;
-            let Some((show, sc)) = best(list, |s| {
-                let mut names = vec![s.name.as_str()];
-                names.extend(s.original_name.as_deref());
-                score(query, *year, &names, s.year)
-            }) else {
-                return Ok(Err(format!("aucune série trouvée pour « {query} »")));
+        Match::Series(show, db) => {
+            let Detected::Episode { eps, .. } = det else {
+                return Ok(Err("pas de numéro d'épisode dans le nom du fichier (S01E02, 1x02…)".into()));
             };
-            if sc < o.min_score {
-                return Ok(Err(format!("meilleur résultat trop éloigné : « {} » (score {sc:.2})", show.name)));
+            if cat.series_db != *db {
+                return Ok(Err(format!("résultat {} mais base actuelle {}", db.label(), cat.series_db.label())));
             }
             let mut found = Vec::new();
             for x in eps {
-                match cat.find_episode(&show, x.season, x.episode)? {
+                match cat.find_episode(show, x.season, x.episode)? {
                     Some(e) => found.push(e),
                     None => {
                         let what = match x.season {
@@ -206,7 +306,7 @@ fn resolve(cat: &mut Catalog, det: &Detected, o: &Options, extra: &Bindings) -> 
             b.insert("t", titles.join(" & "));
             b.insert("d", first.airdate.clone().unwrap_or_default());
             b.insert("id", show.id.to_string());
-            b.insert("db", cat.series_db.label().into());
+            b.insert("db", db.label().into());
             Ok(Ok(format::render(&o.series_format, &b)?))
         }
     }
@@ -275,16 +375,25 @@ pub fn sample_bindings(episode: bool) -> Bindings {
     b
 }
 
-/// Calcule le renommage d'une vidéo. `Err` contient un message lisible.
-pub fn plan_file(cat: &mut Catalog, f: &Path, o: &Options) -> std::result::Result<Plan, String> {
-    let det = detect(f, o.mode).ok_or("non reconnu")?;
-    let subs = sidecars(f);
-    let extra = media_bindings(f, &subs);
-    let rel = match resolve(cat, &det, o, &extra) {
-        Ok(Ok(p)) => p,
-        Ok(Err(why)) => return Err(why),
-        Err(e) => return Err(format!("{e:#}")),
-    };
+/// Résultat de la recherche automatique pour une vidéo.
+pub struct FileResult {
+    /// Le renommage proposé, ou la raison de l'échec.
+    pub plan: std::result::Result<Plan, String>,
+    /// Le résultat retenu automatiquement.
+    pub chosen: Option<Candidate>,
+    /// Tous les résultats, pour un choix manuel.
+    pub candidates: Vec<Candidate>,
+    /// Plusieurs résultats proches : à vérifier.
+    pub ambiguous: bool,
+}
+
+impl FileResult {
+    fn err(why: impl Into<String>) -> Self {
+        Self { plan: Err(why.into()), chosen: None, candidates: Vec::new(), ambiguous: false }
+    }
+}
+
+fn build_plan(f: &Path, o: &Options, rel: PathBuf, subs: Vec<(PathBuf, String)>) -> Plan {
     let root = o.output.clone().unwrap_or_else(|| f.parent().unwrap_or(Path::new(".")).to_path_buf());
     let base = rel.file_name().unwrap_or_default().to_string_lossy().to_string();
     let new_stem = root.join(&rel);
@@ -294,5 +403,63 @@ pub fn plan_file(cat: &mut Catalog, f: &Path, o: &Options) -> std::result::Resul
     for (sub, suffix) in subs {
         plan.push((sub, new_stem.with_file_name(format!("{base}{suffix}"))));
     }
-    Ok(plan)
+    plan
+}
+
+/// Renommage d'une vidéo avec un résultat imposé (choix manuel) : aucun seuil de similarité.
+pub fn plan_with(cat: &mut Catalog, f: &Path, o: &Options, c: &Candidate) -> std::result::Result<Plan, String> {
+    let det = match (detect(f, o.mode), &c.m) {
+        (Some(d), _) => d,
+        // nom non reconnu : un film choisi à la main suffit
+        (None, Match::Movie(_)) => Detected::Movie { query: String::new(), year: None },
+        (None, Match::Series(..)) => return Err("pas de numéro d'épisode dans le nom du fichier".into()),
+    };
+    let subs = sidecars(f);
+    let extra = media_bindings(f, &subs);
+    match render(cat, &det, c, o, &extra) {
+        Ok(Ok(rel)) => Ok(build_plan(f, o, rel, subs)),
+        Ok(Err(why)) => Err(why),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// Calcule le renommage d'une vidéo en prenant le résultat le plus ressemblant.
+pub fn plan_file(cat: &mut Catalog, f: &Path, o: &Options) -> FileResult {
+    let Some(det) = detect(f, o.mode) else { return FileResult::err("non reconnu") };
+    let list = match candidates(cat, det.kind(), det.query(), det.year()) {
+        Ok(l) => l,
+        Err(e) => return FileResult::err(format!("{e:#}")),
+    };
+    let ambiguous = is_ambiguous(&list);
+    let Some(best) = list.first().cloned() else {
+        let what = if det.kind() == Kind::Movie { "aucun film" } else { "aucune série" };
+        return FileResult::err(format!("{what} trouvé(e) pour « {} »", det.query()));
+    };
+    if best.score < o.min_score {
+        return FileResult {
+            plan: Err(format!("meilleur résultat trop éloigné : « {} » (score {:.2})", best.title(), best.score)),
+            chosen: None,
+            candidates: list,
+            ambiguous: false,
+        };
+    }
+    let plan = plan_with(cat, f, o, &best);
+    FileResult { plan, chosen: Some(best), candidates: list, ambiguous }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(name: &str, year: Option<i32>, score: f32) -> Candidate {
+        let s = Series { id: 1, name: name.into(), original_name: None, year };
+        Candidate { m: Match::Series(s, SeriesDb::Tvmaze), score }
+    }
+
+    #[test]
+    fn ambiguity() {
+        assert!(!is_ambiguous(&[cand("The Office", Some(2005), 1.0)]));
+        assert!(is_ambiguous(&[cand("The Office", Some(2005), 1.0), cand("The Office", Some(2001), 1.0)]));
+        assert!(!is_ambiguous(&[cand("The Office", Some(2005), 1.1), cand("The Office", Some(2001), 0.9)]));
+    }
 }
